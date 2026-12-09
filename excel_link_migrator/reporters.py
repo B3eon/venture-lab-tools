@@ -297,8 +297,22 @@ def render_repoint_text(result: "RepointResult") -> str:
         for err in result.errors:
             lines.append(f"  - {err}")
 
+    to_web = sum(
+        1
+        for ch in result.changes
+        if ch.new_target.lower().lstrip("'").startswith(("http://", "https://"))
+        and not ch.old_target.lower().lstrip("'").startswith(("http://", "https://"))
+    )
+    if to_web:
+        lines.append("")
+        lines.append(
+            f"Note: {to_web} change(s) turn a file path into a web address. Excel only follows such a link "
+            "when the file exists at that address and the user is signed in. Apply to one workbook, open it "
+            "in Excel and check Data > Workbook Links before applying to the rest."
+        )
+
     if result.dry_run and result.total_changes > 0:
         lines.append("")
-        lines.append("Next step: re-run with --apply and a valid Pro license key (--license-key or ELM_LICENSE_KEY).")
+        lines.append("Next step: install the Excel Link Migrator Pro add-on package ($79 one-time) and re-run with --apply.")
 
     return "\n".join(lines)

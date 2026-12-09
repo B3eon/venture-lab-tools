@@ -4,9 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "excel-link-migrator"
-version = "0.2.0"
-description = "Inventory scanner and safe bulk .xlsx/.xlsm repoint utility for Excel external links and Power BI (.pbix) data sources."
+version = "0.3.0"
+description = "Read-only inventory scanner and dry-run repoint preview CLI for Excel (.xlsx/.xlsm) external links and Power BI templates (.pbit)."
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = []
 
@@ -15,3 +16,4 @@ excel-link-migrator = "excel_link_migrator.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["excel_link_migrator*"]
+exclude = ["pro_private*"]

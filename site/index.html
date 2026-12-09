@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Excel Link Migrator — Inventory &amp; Bulk .xlsx/.xlsm Repoint Utility</title>
-  <meta name="description" content="Zero-dependency local Python CLI to inventory Excel (.xlsx/.xlsm) external links, formulas, and Power BI (.pbix) data sources before file-server or SharePoint migrations, plus bulk .xlsx/.xlsm repointing with .bak backups.">
+  <meta name="description" content="Zero-dependency local Python CLI to inventory Excel (.xlsx/.xlsm) external links, connections and Power Query sources before a file-server migration, plus bulk .xlsx/.xlsm repointing with .bak backups. Power BI templates (.pbit) are inventoried read-only.">
   <style>
     :root {
       --bg: #f6f8fa;
@@ -320,7 +320,45 @@
       gap: 16px;
       flex-wrap: wrap;
     }
+
+    .table-scroll {
+      overflow-x: auto;
+    }
+
+    .table-scroll table {
+      min-width: 560px;
+    }
+
+    .install {
+      max-width: 720px;
+      margin: 0 0 16px;
+    }
+
+    .sample-caption {
+      font-size: 0.92rem;
+      color: var(--muted);
+      max-width: 780px;
+      margin: 0 0 8px;
+    }
+
+    .terms {
+      list-style: none;
+      margin: 16px 0 10px;
+      padding: 12px 14px;
+      background: var(--surface-alt);
+      border-radius: 8px;
+    }
+
+    .card .terms li {
+      font-size: 0.9rem;
+    }
   </style>
+
+  <!-- ANALYTICS SLOT: off until you add your GoatCounter site code.
+       To turn on: replace YOURCODE, then move the script line below out of this comment.
+       Also uncomment the "ANALYTICS NOTE" line in the footer.
+  <script data-goatcounter="https://YOURCODE.goatcounter.com/count" async src="https://gc.zgo.at/count.js"></script>
+  -->
 </head>
 <body>
   <header>
@@ -328,7 +366,8 @@
       <div class="brand">Excel<span>LinkMigrator</span></div>
       <nav class="nav-links" aria-label="Primary">
         <a href="#how-it-works">How it works</a>
-        <a href="#scope">Scope &amp; .pbix boundary</a>
+        <a href="#sample-output">Sample output</a>
+        <a href="#scope">Scope &amp; Power BI boundary</a>
         <a href="#pricing">Pricing</a>
         <a href="https://github.com/B3eon/venture-lab-tools" target="_blank" rel="noopener">GitHub Repo</a>
       </nav>
@@ -339,14 +378,17 @@
     <section class="hero">
       <div class="wrap">
         <span class="eyebrow">100% Local Python CLI &bull; Zero Dependencies &bull; Runs Offline</span>
-        <h1>Audit every broken Excel &amp; Power BI data link before cutover—and bulk-repoint <code>.xlsx</code> / <code>.xlsm</code> paths safely.</h1>
+        <h1>Find every external link in your Excel workbooks before a file-server move—and bulk-repoint <code>.xlsx</code> / <code>.xlsm</code> paths safely.</h1>
         <p class="lead">
-          Moving a Windows file share, UNC server, or SharePoint library? Scan folders of workbooks and reports locally to list every external link, query table, formula reference, and Power Query source, then bulk-repoint <code>.xlsx</code> and <code>.xlsm</code> paths with dry-run diffs and verified <code>.bak</code> backups.
+          Moving a Windows file share or mapped drive to a new server? Scan folders of workbooks locally to list every external link, connection, query table, and Power Query source, then bulk-repoint <code>.xlsx</code> and <code>.xlsm</code> paths with dry-run diffs and verified <code>.bak</code> backups. Moving to SharePoint? The scan and dry-run work today; applying web-address targets is experimental until you have checked one rewritten workbook in Excel.
         </p>
         <div class="cta-row">
           <a class="btn btn-primary" href="https://github.com/B3eon/venture-lab-tools" target="_blank" rel="noopener">Run Free Read-Only Scanner (GitHub)</a>
           <a class="btn btn-secondary" href="https://buy.stripe.com/dRm8wP8Py5aS3MRa9X7kc00" target="_blank" rel="noopener">Buy Pro Repoint License — $79 One-Time</a>
         </div>
+        <pre class="install"><code># Install the free scanner (Python 3.10+), then audit a folder
+pip install git+https://github.com/B3eon/venture-lab-tools.git
+excel-link-migrator scan C:\Shared\Finance --format html --out .\audit.html</code></pre>
         <p class="trust-note">
           No cloud uploads, no Excel COM automation required, Python &ge; 3.10 standard library only.
         </p>
@@ -374,21 +416,64 @@
           </div>
         </div>
 
-        <pre><code># 1. Free read-only scan across .xlsx, .xlsm, and .pbix files
+        <pre><code># 1. Free read-only scan across .xlsx, .xlsm, and Power BI .pbit templates
 python -m excel_link_migrator scan C:\Shared\Finance --format all --out .\audit_report
 
 # 2. Free dry-run diff preview using a CSV mapping table (old_prefix,new_prefix)
 python -m excel_link_migrator repoint C:\Shared\Finance --map-file .\mappings.csv
 
-# 3. Activate Pro license once and apply .xlsx/.xlsm rewrites with .bak backups
-python -m excel_link_migrator activate --key ELM1-YOURTAG-0001-XXXXXXXXXXXX
+# 3. Install the emailed Pro package once and apply .xlsx/.xlsm rewrites with .bak backups
+pip install .\excel-link-migrator-pro-0.3.0.zip
 python -m excel_link_migrator repoint C:\Shared\Finance --map-file .\mappings.csv --apply</code></pre>
+      </div>
+    </section>
+
+    <section id="sample-output">
+      <div class="wrap">
+        <h2>What the free scan and dry-run print</h2>
+        <p class="sample-caption">
+          Excerpts of real console output, run against the synthetic workbooks built by the repo's own test fixtures (<code>tests/fixtures.py</code>). Server names are placeholders.
+        </p>
+        <pre><code>&gt; excel-link-migrator scan .\Finance
+Files Scanned:  2 (.xlsx=1, .xlsm=1, .pbix=0)
+Total Links:    15
+  Fixable (v1): 12 (.xlsx/.xlsm XML targets eligible for bulk repoint)
+  Read-Only:    3 (.pbix / Power Query M / DDE / mailto for review)
+Unique Targets: 14
+Scan Errors:    0
+
+Top Target Roots / Servers:
+     5  \\oldserver\finance
+     2  (relative_or_other)
+     2  https://old-intranet.corp.local
+     1  \\oldserver\odc
+     1  Data Source=OLDSQL01
+     ...</code></pre>
+        <pre><code>&gt; excel-link-migrator repoint .\Finance --old "\\oldserver\finance" --new "\\newserver\finance"
+Mode:            DRY-RUN PREVIEW (no files modified)
+Files Inspected: 2
+Files Modified:  0
+Total Changes:   4
+Errors:          0
+
+Target Diff:
+  [external_link] Budget/FY26_Budget.xlsx :: xl/externalLinks/_rels/externalLink1.xml.rels (rId=rId1)
+    - file:///\\oldserver\finance\Budget2025.xlsx
+    + file:///\\newserver\finance\Budget2025.xlsx
+  [pivot_cache_link] Budget/FY26_Budget.xlsx :: xl/pivotCache/_rels/pivotCacheDefinition1.xml.rels (rId=rId1)
+    - \\oldserver\finance\CubeSource.xlsx
+    + \\newserver\finance\CubeSource.xlsx
+  [formula_external_ref] Budget/FY26_Budget.xlsx :: xl/worksheets/sheet1.xml (cell=A1)
+    - '\\oldserver\finance\[Budget2025.xlsx]Summary'!B4
+    + '\\newserver\finance\[Budget2025.xlsx]Summary'!B4
+  ...</code></pre>
       </div>
     </section>
 
     <section id="scope">
       <div class="wrap">
         <h2>What gets inspected &amp; what gets modified</h2>
+        <div class="table-scroll">
         <table>
           <thead>
             <tr>
@@ -403,7 +488,7 @@ python -m excel_link_migrator repoint C:\Shared\Finance --map-file .\mappings.cs
               <td><code>.xlsx</code> / <code>.xlsm</code> external links &amp; hyperlinks</td>
               <td>Inspected</td>
               <td>Rewritten</td>
-              <td>Updates <code>externalLink</code> &amp; hyperlink relationship XML targets; preserves <code>file:///</code> scheme when present.</td>
+              <td>Updates <code>externalLink</code> &amp; hyperlink relationship XML targets; keeps the <code>file:///</code> scheme for file-share targets.</td>
             </tr>
             <tr>
               <td><code>.xlsx</code> / <code>.xlsm</code> connections, query tables &amp; formulas</td>
@@ -412,16 +497,29 @@ python -m excel_link_migrator repoint C:\Shared\Finance --map-file .\mappings.cs
               <td>Updates connection strings, query locations, worksheet formulas, and <code>definedNames</code> (unless <code>--no-formulas</code>).</td>
             </tr>
             <tr>
-              <td>Power BI <code>.pbix</code> (<code>Connections</code>, <code>DataModelSchema</code>, <code>DataMashup</code>)</td>
+              <td>Excel Power Query sources (<code>customXml</code> <code>DataMashup</code>)</td>
+              <td>Inspected (Read-Only)</td>
+              <td><strong>Not rewritten in v1</strong></td>
+              <td>Lists every <code>File.Contents</code>, <code>Folder.Files</code>, <code>Sql.Database</code> and similar source so you know which queries to edit.</td>
+            </tr>
+            <tr>
+              <td>Power BI templates <code>.pbit</code> (<code>DataModelSchema</code>, <code>DataMashup</code>)</td>
               <td>Inspected (Read-Only)</td>
               <td><strong>Skipped in v1</strong></td>
-              <td>Reported in inventory so you know which <code>.pbix</code> files need Power BI Desktop updates.</td>
+              <td>Reads query sources, shared expressions and parameters.</td>
+            </tr>
+            <tr>
+              <td>Power BI reports <code>.pbix</code></td>
+              <td>Listed, model not readable</td>
+              <td><strong>Skipped in v1</strong></td>
+              <td>Current Power BI Desktop keeps queries in a compressed <code>DataModel</code> part this tool cannot read. Each such file is flagged, never reported as clean. Export it as a <code>.pbit</code> template to inventory it.</td>
             </tr>
           </tbody>
         </table>
+        </div>
 
         <div class="notice" style="margin-top: 18px;">
-          <strong>Important v1 Safety Boundary:</strong> Version 1 performs <strong>read-only inventory</strong> on Power BI <code>.pbix</code> files and never writes to <code>.pbix</code> binaries. Before modifying any <code>.xlsx</code> or <code>.xlsm</code> workbook, <code>repoint --apply</code> copies the original to a SHA-256 verified <code>.bak</code> file, writes changes to a temporary archive, verifies every ZIP member CRC, and only then replaces the workbook. Always test on a copy of your migration folder first.
+          <strong>Important v1 Safety Boundary:</strong> Version 1 is <strong>read-only</strong> on Power BI <code>.pbix</code> and <code>.pbit</code> files and never writes to them. Before modifying any <code>.xlsx</code> or <code>.xlsm</code> workbook, <code>repoint --apply</code> copies the original to a SHA-256 verified <code>.bak</code> file, writes changes to a temporary archive, verifies every ZIP member CRC, and only then replaces the workbook. Always test on a copy of your migration folder first.
         </div>
       </div>
     </section>
@@ -435,7 +533,7 @@ python -m excel_link_migrator repoint C:\Shared\Finance --map-file .\mappings.cs
             <div class="price">$0 <small>MIT / Open CLI</small></div>
             <p>Everything needed to scope your migration and verify counts before cutover.</p>
             <ul>
-              <li>Full read-only <code>scan</code> for <code>.xlsx</code>, <code>.xlsm</code>, and <code>.pbix</code></li>
+              <li>Full read-only <code>scan</code> for <code>.xlsx</code>, <code>.xlsm</code>, and <code>.pbit</code>; <code>.pbix</code> files are listed and flagged</li>
               <li>Text, JSON, CSV, and self-contained HTML audit reports</li>
               <li><code>repoint</code> dry-run diff preview with CSV/JSON prefix maps</li>
               <li>Longest-prefix-wins &amp; path-boundary matching guards</li>
@@ -446,20 +544,25 @@ python -m excel_link_migrator repoint C:\Shared\Finance --map-file .\mappings.cs
           </div>
 
           <div class="card pricing-card">
-            <h3>Pro Bulk Repoint License</h3>
+            <h3>Pro Bulk Repoint Package</h3>
             <div class="price">$79 <small>USD one-time &bull; no subscription</small></div>
             <p>For BI analysts and IT teams who need to bulk-update <code>.xlsx</code> and <code>.xlsm</code> paths on cutover day.</p>
             <ul>
-              <li>Unlocks <code>repoint --apply</code> across entire directory trees</li>
+              <li>Private Pro add-on package unlocking <code>repoint --apply</code> across entire directory trees</li>
               <li>SHA-256 verified <code>.bak</code> backups (adjacent or <code>--backup-dir</code>)</li>
               <li>Atomic temp-file ZIP rewrite with post-write CRC verification</li>
-              <li>Offline <code>ELM1-...</code> key activation—works in air-gapped environments</li>
+              <li>Zero license keys or activation servers—install offline with <code>pip install</code></li>
             </ul>
             <p style="margin-top: 16px;">
-              <a class="btn btn-primary" href="https://buy.stripe.com/dRm8wP8Py5aS3MRa9X7kc00" target="_blank" rel="noopener">Buy Pro License ($79) via Stripe</a>
+              <a class="btn btn-primary" href="https://buy.stripe.com/dRm8wP8Py5aS3MRa9X7kc00" target="_blank" rel="noopener">Buy Pro Package ($79) via Stripe</a>
             </p>
+            <ul class="terms">
+              <li><strong>Delivery:</strong> the private Pro add-on package (<code>excel-link-migrator-pro-0.3.0.zip</code>) is emailed to your checkout address within 24 hours of purchase. No license keys, account, or external server required.</li>
+              <li><strong>Refunds:</strong> full refund within 14 days of purchase, on request by email.</li>
+              <li><strong>Support:</strong> <a href="mailto:venturelabtools@gmail.com">venturelabtools@gmail.com</a></li>
+            </ul>
             <p class="trust-note">
-              Checkout operated by Venture Lab Tools via Stripe. Your offline <code>ELM1-...</code> activation key is sent to your checkout email—no account or external license server required.
+              Checkout operated by Venture Lab Tools via Stripe.
             </p>
           </div>
         </div>
@@ -470,7 +573,11 @@ python -m excel_link_migrator repoint C:\Shared\Finance --map-file .\mappings.cs
   <footer>
     <div class="wrap footer-row">
       <div>
-        <strong>Venture Lab Tools</strong> &bull; Excel Link Migrator v0.2.0
+        <strong>Venture Lab Tools</strong> &bull; Excel Link Migrator v0.3.0
+        <br>Support: <a href="mailto:venturelabtools@gmail.com">venturelabtools@gmail.com</a> &bull; Pro package emailed within 24 hours &bull; 14-day full refund
+        <!-- ANALYTICS NOTE: uncomment when the analytics slot in the head is on.
+        <br>This page counts visits with cookie-free GoatCounter. The CLI itself makes no network calls.
+        -->
       </div>
       <div>
         <a href="https://github.com/B3eon/venture-lab-tools" target="_blank" rel="noopener">Source on GitHub</a>
@@ -481,5 +588,32 @@ python -m excel_link_migrator repoint C:\Shared\Finance --map-file .\mappings.cs
       </div>
     </div>
   </footer>
+
+  <script>
+    /* Channel tag pass-through. A visit to this page with ?ref=some_channel
+       adds client_reference_id=some_channel to the Stripe links, so a paid
+       order can be traced to the channel it came from. No cookies, no network
+       calls; the tag is kept in sessionStorage for this tab only. */
+    (function () {
+      try {
+        var ok = /^[A-Za-z0-9_-]{1,40}$/;
+        var ref = new URLSearchParams(window.location.search).get("ref");
+        if (ref && ok.test(ref)) {
+          try { window.sessionStorage.setItem("elm_ref", ref); } catch (e) {}
+        } else {
+          ref = null;
+          try { ref = window.sessionStorage.getItem("elm_ref"); } catch (e) {}
+        }
+        if (!ref || !ok.test(ref)) { return; }
+        var links = document.querySelectorAll("a");
+        for (var i = 0; i < links.length; i++) {
+          if (links[i].hostname !== "buy.stripe.com") { continue; }
+          var url = new URL(links[i].href);
+          url.searchParams.set("client_reference_id", ref);
+          links[i].href = url.toString();
+        }
+      } catch (e) {}
+    })();
+  </script>
 </body>
 </html>

@@ -6,7 +6,6 @@ import argparse
 import sys
 from pathlib import Path
 
-from .license import LicenseError, resolve_license, save_license
 from .mapping import MappingRule, load_mapping_file
 from .reporters import (
     render_csv,
@@ -16,7 +15,7 @@ from .reporters import (
     render_repoint_text,
     render_text_summary,
 )
-from .repoint import repoint_path
+from .repoint import ProPackageRequiredError, repoint_path
 from .scanner import SUPPORTED_EXTENSIONS, scan_path
 
 
@@ -57,7 +56,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--ext",
         action="append",
         default=None,
-        help="Limit extensions (repeatable, e.g. --ext .xlsx --ext .pbix). Default: .xlsx, .xlsm, .pbix.",
+        help="Limit extensions (repeatable, e.g. --ext .xlsx --ext .pbit). Default: .xlsx, .xlsm, .pbix, .pbit.",
     )
 
     repoint_cmd = sub.add_parser(
@@ -93,17 +92,12 @@ def build_parser() -> argparse.ArgumentParser:
     repoint_cmd.add_argument(
         "--apply",
         action="store_true",
-        help="Write changes with verified .bak backups (requires Pro license key; default is dry-run).",
+        help="Write changes with verified .bak backups (requires the Pro add-on package; default is dry-run).",
     )
     repoint_cmd.add_argument(
         "--backup-dir",
         default="",
         help="Optional directory for .bak backups (default: adjacent to each modified workbook).",
-    )
-    repoint_cmd.add_argument(
-        "--license-key",
-        default="",
-        help="Pro license key (or set ELM_LICENSE_KEY / activate beforehand).",
     )
     repoint_cmd.add_argument(
         "--format",
@@ -115,22 +109,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--out",
         default="",
         help="Optional output file path for diff/summary report.",
-    )
-
-    activate_cmd = sub.add_parser(
-        "activate",
-        help="Validate and save a Pro license key, or inspect current activation status.",
-    )
-    activate_cmd.add_argument("--key", default="", help="Pro license key (ELM1-...).")
-    activate_cmd.add_argument(
-        "--status",
-        action="store_true",
-        help="Display current resolved license status without modifying config.",
-    )
-    activate_cmd.add_argument(
-        "--config-path",
-        default="",
-        help="Optional override path for local license JSON file.",
     )
 
     return parser
@@ -220,10 +198,9 @@ def _handle_repoint(args: argparse.Namespace) -> int:
             dry_run=not args.apply,
             include_formulas=not args.no_formulas,
             backup_dir=args.backup_dir or None,
-            license_key=args.license_key or None,
         )
-    except LicenseError as exc:
-        print(f"Pro license required: {exc}", file=sys.stderr)
+    except ProPackageRequiredError as exc:
+        print(f"Pro package required: {exc}", file=sys.stderr)
         return 3
     except (OSError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -240,29 +217,6 @@ def _handle_repoint(args: argparse.Namespace) -> int:
     return 1 if result.errors else 0
 
 
-def _handle_activate(args: argparse.Namespace) -> int:
-    cfg = Path(args.config_path) if args.config_path else None
-    if args.status or not args.key:
-        status = resolve_license(config_path=cfg)
-        print(f"Valid:  {status.valid}")
-        print(f"Tier:   {status.tier}")
-        print(f"Source: {status.source}")
-        if status.holder:
-            print(f"Holder: {status.holder}")
-        if status.key_masked:
-            print(f"Key:    {status.key_masked}")
-        print(f"Detail: {status.reason}")
-        return 0 if status.valid else 3
-
-    try:
-        status = save_license(args.key, config_path=cfg)
-        print(f"Activated Pro license for {status.holder} ({status.key_masked}) -> {status.source}")
-        return 0
-    except LicenseError as exc:
-        print(f"Activation failed: {exc}", file=sys.stderr)
-        return 3
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -271,8 +225,6 @@ def main(argv: list[str] | None = None) -> int:
         return _handle_scan(args)
     if args.command == "repoint":
         return _handle_repoint(args)
-    if args.command == "activate":
-        return _handle_activate(args)
     return 2
 
 

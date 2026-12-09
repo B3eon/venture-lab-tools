@@ -1,11 +1,14 @@
-"""Read-only inventory scanner for Excel (.xlsx/.xlsm) and Power BI (.pbix) files."""
+"""Read-only inventory scanner for Excel (.xlsx/.xlsm) and Power BI (.pbix/.pbit) files."""
 
 from __future__ import annotations
 
+import base64
+import binascii
 import io
 import json
 import os
 import re
+import struct
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,7 +18,14 @@ from xml.etree import ElementTree as ET
 from .models import FileScanError, LinkFinding, ScanResult, classify_target
 
 MAX_ZIP_MEMBER_BYTES = 32 * 1024 * 1024
-SUPPORTED_EXTENSIONS = (".xlsx", ".xlsm", ".pbix")
+# Worksheets are stream-parsed, so this cap only guards against decompression bombs.
+MAX_STREAMED_SHEET_BYTES = 2 * 1024 * 1024 * 1024
+SUPPORTED_EXTENSIONS = (".xlsx", ".xlsm", ".pbix", ".pbit")
+PBIX_MODEL_NOT_READABLE = (
+    "Data sources not inspected: this .pbix keeps its queries in the compressed DataModel part, "
+    "which this tool cannot read. In Power BI Desktop use File > Export > Power BI template "
+    "and scan the .pbit instead."
+)
 
 _EXTERNAL_LINK_REL_TYPES = {
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLinkPath",
@@ -36,19 +46,50 @@ _FORMULA_PATH_RE = re.compile(
     """
 )
 
-# Power Query M connector calls (used in Excel customXml / PBIX DataMashup / DataModelSchema)
+# Power Query M connector calls (Excel customXml DataMashup, PBIX/PBIT DataMashup and DataModelSchema)
+_M_STRING = r'"(?:[^"]|"")*"'
+_M_IDENT = r'(?:\#"(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_.]*(?![A-Za-z0-9_.]))(?!\s*\()'
+_M_ARG = rf"(?:{_M_STRING}|{_M_IDENT})"
 _PQ_CALL_RE = re.compile(
-    r"""(?isx)\b(
+    r"""(?isx)(?<![A-Za-z0-9_.])(
         File\.Contents | Folder\.Files | Folder\.Contents |
         SharePoint\.Files | SharePoint\.Contents | SharePoint\.Tables |
-        Web\.Contents | OData\.Feed |
+        Web\.Contents | Web\.Page | Web\.BrowserContents | OData\.Feed |
         Sql\.Database | Sql\.Databases |
         Oracle\.Database | PostgreSQL\.Database | MySQL\.Database |
-        Snowflake\.Databases | AzureStorage\.Blobs | DataLake\.Contents |
+        Snowflake\.Databases | AzureStorage\.Blobs | AzureStorage\.DataLake | DataLake\.Contents |
+        AnalysisServices\.Database | AnalysisServices\.Databases |
+        Odbc\.DataSource | Odbc\.Query | OleDb\.DataSource | OleDb\.Query |
         Excel\.Workbook | Csv\.Document
-    )\s*\(([^()]{1,600})\)"""
+    )\s*\(\s*(""" + _M_ARG + r""")(?:\s*,\s*(""" + _M_ARG + r"""))?"""
 )
 _QUOTED_ARG_RE = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"')
+# shared Name = "literal" [meta [...]];   (Power Query parameters and constants)
+_M_SHARED_LITERAL_RE = re.compile(
+    r"""(?isx)\bshared\s+(\#"(?:[^"]|"")+"|[A-Za-z_][A-Za-z0-9_.]*)\s*=\s*
+        ("(?:[^"]|"")*")\s*(?:meta\s*\[.*?\]\s*)?;"""
+)
+_M_STRING_RE = re.compile(_M_STRING)
+_M_PATH_LITERAL_RE = re.compile(r"(?i)^(?:\\\\[^\\/]+\\[^\\/]|[A-Za-z]:\\|https?://[^/\s]+|file://)")
+_SERVER_STYLE_CONNECTORS = {
+    "sql.database", "sql.databases", "oracle.database", "postgresql.database",
+    "mysql.database", "snowflake.databases", "analysisservices.database",
+    "analysisservices.databases",
+}
+
+
+def _m_unquote(token: str) -> str:
+    """Return the value of an M string literal or the bare name of an identifier."""
+    if token.startswith('#"') and token.endswith('"'):
+        return token[2:-1].replace('""', '"')
+    if token.startswith('"') and token.endswith('"') and len(token) >= 2:
+        return token[1:-1].replace('""', '"')
+    return token
+
+
+def _m_shared_literals(text: str) -> dict[str, str]:
+    """Map shared query/parameter names to their value when that value is a plain string."""
+    return {_m_unquote(m.group(1)): _m_unquote(m.group(2)) for m in _M_SHARED_LITERAL_RE.finditer(text)}
 
 
 def _local_name(tag: str) -> str:
@@ -93,25 +134,54 @@ def _extract_pq_findings(
     file_type: str,
     part_path: str,
     category: str,
+    params: dict[str, str] | None = None,
+    include_literals: bool = False,
 ) -> list[LinkFinding]:
+    """Find data-source calls in Power Query M text.
+
+    Set ``include_literals`` only when ``text`` is known to be M source: it also reports
+    path-like string literals that are not passed straight to a connector.
+
+    The first argument may be a string literal or the name of a parameter/query. Names are
+    resolved through ``params`` (plus any ``shared Name = "literal";`` found in ``text``);
+    an unresolved name is still reported so a computed location is never silently dropped.
+    """
+    known = dict(params or {})
+    known.update(_m_shared_literals(text))
     findings: list[LinkFinding] = []
     seen: set[tuple[str, str]] = set()
     for match in _PQ_CALL_RE.finditer(text):
         connector = match.group(1)
-        args_raw = match.group(2)
-        quoted = [q.replace('""', '"').strip() for q in _QUOTED_ARG_RE.findall(args_raw)]
-        if not quoted:
+        values: list[str] = []
+        notes: list[str] = []
+        for token in (match.group(2), match.group(3)):
+            if token is None:
+                continue
+            token = token.strip()
+            if token.startswith('"'):
+                values.append(_m_unquote(token).strip())
+                continue
+            name = _m_unquote(token)
+            if name in known:
+                values.append(known[name].strip())
+                notes.append(f"via parameter {name}")
+            else:
+                values.append(f"(M expression: {name})")
+                notes.append(f"location comes from query or parameter {name}")
+        if not values or not values[0]:
             continue
-        if connector.lower() in {"sql.database", "sql.databases", "oracle.database", "postgresql.database", "mysql.database", "snowflake.databases"} and len(quoted) >= 2:
-            target = f"Server={quoted[0]};Database={quoted[1]}"
+        if connector.lower() in _SERVER_STYLE_CONNECTORS and len(values) >= 2:
+            target = f"Server={values[0]};Database={values[1]}"
             t_type = "connection_string"
         else:
-            target = quoted[0]
-            t_type = classify_target(target)
+            target = values[0]
+            t_type = "other" if target.startswith("(M expression:") else classify_target(target)
+            notes = notes[:1]
         key = (connector, target)
-        if key in seen or not target:
+        if key in seen:
             continue
         seen.add(key)
+        detail = f"connector={connector}" + (f"; {'; '.join(notes)}" if notes else "")
         findings.append(
             LinkFinding(
                 file_path=file_path,
@@ -120,11 +190,82 @@ def _extract_pq_findings(
                 category=category,
                 target=target,
                 target_type=t_type,
-                detail=f"connector={connector}",
+                detail=detail,
+                fixable_in_v1=False,
+            )
+        )
+
+    if not include_literals:
+        return findings
+
+    # Paths held in a step, parameter or constant rather than passed straight to a connector
+    reported = {f.target for f in findings}
+    for literal in _M_STRING_RE.finditer(text):
+        value = _m_unquote(literal.group(0)).strip()
+        if value in reported or not _M_PATH_LITERAL_RE.match(value):
+            continue
+        reported.add(value)
+        findings.append(
+            LinkFinding(
+                file_path=file_path,
+                file_type=file_type,
+                part_path=part_path,
+                category=category,
+                target=value,
+                target_type=classify_target(value),
+                detail="string literal in query text",
                 fixable_in_v1=False,
             )
         )
     return findings
+
+
+def _qdeff_formula_text(raw: bytes) -> str | None:
+    """Return the M source held in an MS-QDEFF stream, or None if ``raw`` is not one.
+
+    Layout: 4-byte version (0), 4-byte package length, then an OPC ZIP holding
+    Formulas/Section1.m. Further sections follow the package and can embed another
+    ZIP, so the package must be cut out by its declared length before opening it.
+    """
+    if len(raw) < 12:
+        return None
+    version, package_len = struct.unpack_from("<II", raw, 0)
+    if version != 0 or package_len < 22 or 8 + package_len > len(raw):
+        return None
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw[8 : 8 + package_len]), "r") as package:
+            texts = [
+                _decode_pbix_text(_read_member_bounded(package, name))
+                for name in sorted(package.namelist())
+                if name.lower().endswith(".m")
+            ]
+    except zipfile.BadZipFile:
+        return None
+    return "\n".join(texts) if texts else None
+
+
+_CUSTOM_XML_MASHUP_RE = re.compile(r"<DataMashup\b[^>]*>\s*([A-Za-z0-9+/=\s]+?)\s*</DataMashup>")
+
+
+def _scan_custom_xml(raw: bytes, file_path: str, file_type: str, member: str) -> list[LinkFinding]:
+    """Scan one customXml item. Excel keeps Power Query in a base64 MS-QDEFF <DataMashup> element."""
+    text = _decode_pbix_text(raw)
+    match = _CUSTOM_XML_MASHUP_RE.search(text)
+    if match:
+        try:
+            formula_text = _qdeff_formula_text(base64.b64decode(match.group(1)))
+        except (binascii.Error, ValueError):
+            formula_text = None
+        if formula_text:
+            return _extract_pq_findings(
+                formula_text,
+                file_path,
+                file_type,
+                f"{member}:Formulas/Section1.m",
+                "power_query_m",
+                include_literals=True,
+            )
+    return _extract_pq_findings(text, file_path, file_type, member, "power_query_m")
 
 
 def _scan_xlsx_rels(
@@ -354,16 +495,54 @@ def _scan_xlsx_workbook_and_sheets(
                             fixable_in_v1=True,
                         )
                     )
-        return findings
+    return findings
 
-    # Worksheet formulas (<c r="A1"><f>...</f></c>)
-    for cell in root.iter():
-        if _local_name(cell.tag) != "c":
-            continue
-        cell_ref = cell.attrib.get("r", "")
-        for child in cell:
-            if _local_name(child.tag) == "f" and child.text:
-                for m in _FORMULA_PATH_RE.finditer(child.text):
+
+_SHEET_PATH_HINTS = (b"://", b":\\", b"\\\\")
+
+
+def _sheet_may_contain_paths(zf: zipfile.ZipFile, member: str) -> bool:
+    """Cheap streamed check: a sheet without these byte sequences cannot hold a path in a formula."""
+    info = zf.getinfo(member)
+    if info.file_size > MAX_STREAMED_SHEET_BYTES:
+        raise ValueError(
+            f"ZIP member '{member}' exceeds safety limit ({info.file_size} > {MAX_STREAMED_SHEET_BYTES} bytes)"
+        )
+    tail = b""
+    with zf.open(info, "r") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                return False
+            window = tail + chunk
+            if any(hint in window for hint in _SHEET_PATH_HINTS):
+                return True
+            tail = window[-3:]
+
+
+def _scan_xlsx_sheet_formulas(
+    zf: zipfile.ZipFile,
+    member: str,
+    file_path: str,
+    file_type: str,
+) -> list[LinkFinding]:
+    """Stream worksheet formulas (<c r="A1"><f>...</f></c>) so very large sheets stay in bounded memory."""
+    findings: list[LinkFinding] = []
+    if not _sheet_may_contain_paths(zf, member):
+        return findings
+    cell_ref = ""
+    sheet_data = None
+    with zf.open(zf.getinfo(member), "r") as fh:
+        for event, elem in ET.iterparse(fh, events=("start", "end")):
+            lname = _local_name(elem.tag)
+            if event == "start":
+                if lname == "c":
+                    cell_ref = elem.attrib.get("r", "")
+                elif lname == "sheetData":
+                    sheet_data = elem
+                continue
+            if lname == "f" and elem.text:
+                for m in _FORMULA_PATH_RE.finditer(elem.text):
                     target = m.group(0).strip()
                     findings.append(
                         LinkFinding(
@@ -377,44 +556,68 @@ def _scan_xlsx_workbook_and_sheets(
                             fixable_in_v1=True,
                         )
                     )
+            elif lname == "row":
+                elem.clear()
+                if sheet_data is not None:
+                    # Drop finished rows from the tree so memory stays flat on million-row sheets
+                    sheet_data.clear()
     return findings
 
 
-def _scan_xlsx_or_xlsm(path: Path, display_path: str, include_formulas: bool) -> list[LinkFinding]:
+def _scan_xlsx_member(
+    zf: zipfile.ZipFile,
+    member: str,
+    display_path: str,
+    file_type: str,
+    include_formulas: bool,
+) -> list[LinkFinding]:
+    lower = member.lower()
+    if lower.endswith(".rels") and (
+        lower.startswith("xl/externallinks/_rels/")
+        or lower.startswith("xl/worksheets/_rels/")
+        or lower.startswith("xl/drawings/_rels/")
+        or lower.startswith("xl/pivotcache/_rels/")
+        or lower == "xl/_rels/workbook.xml.rels"
+    ):
+        return _scan_xlsx_rels(zf, member, display_path, file_type)
+    if lower.startswith("xl/externallinks/") and lower.endswith(".xml"):
+        return _scan_xlsx_external_link_xml(zf, member, display_path, file_type)
+    if lower == "xl/connections.xml":
+        return _scan_xlsx_connections(zf, member, display_path, file_type)
+    if lower.startswith("xl/querytables/") and lower.endswith(".xml"):
+        return _scan_xlsx_query_table(zf, member, display_path, file_type)
+    if include_formulas and lower == "xl/workbook.xml":
+        return _scan_xlsx_workbook_and_sheets(zf, member, display_path, file_type)
+    if include_formulas and lower.startswith("xl/worksheets/") and lower.endswith(".xml"):
+        return _scan_xlsx_sheet_formulas(zf, member, display_path, file_type)
+    if lower.startswith("customxml/") and lower.endswith(".xml"):
+        return _scan_custom_xml(_read_member_bounded(zf, member), display_path, file_type, member)
+    return []
+
+
+def _scan_xlsx_or_xlsm(
+    path: Path,
+    display_path: str,
+    include_formulas: bool,
+    notices: list[FileScanError] | None = None,
+) -> list[LinkFinding]:
+    """Scan one workbook. A part that cannot be read is reported and the other parts are still scanned."""
     file_type = path.suffix.lower().lstrip(".")
     findings: list[LinkFinding] = []
     with zipfile.ZipFile(path, "r") as zf:
-        names = sorted(zf.namelist())
-        for member in names:
-            lower = member.lower()
-            if lower.endswith(".rels") and (
-                lower.startswith("xl/externalLinks/_rels/".lower())
-                or lower.startswith("xl/worksheets/_rels/")
-                or lower.startswith("xl/drawings/_rels/")
-                or lower.startswith("xl/pivotcache/_rels/")
-                or lower == "xl/_rels/workbook.xml.rels"
-            ):
-                findings.extend(_scan_xlsx_rels(zf, member, display_path, file_type))
-            elif lower.startswith("xl/externallinks/") and lower.endswith(".xml"):
-                findings.extend(_scan_xlsx_external_link_xml(zf, member, display_path, file_type))
-            elif lower == "xl/connections.xml":
-                findings.extend(_scan_xlsx_connections(zf, member, display_path, file_type))
-            elif lower.startswith("xl/querytables/") and lower.endswith(".xml"):
-                findings.extend(_scan_xlsx_query_table(zf, member, display_path, file_type))
-            elif include_formulas and (
-                lower == "xl/workbook.xml"
-                or (lower.startswith("xl/worksheets/") and lower.endswith(".xml"))
-            ):
-                findings.extend(_scan_xlsx_workbook_and_sheets(zf, member, display_path, file_type))
-            elif lower.startswith("customxml/") and lower.endswith(".xml"):
-                text = _decode_pbix_text(_read_member_bounded(zf, member))
-                findings.extend(
-                    _extract_pq_findings(text, display_path, file_type, member, "power_query_m")
-                )
+        for member in sorted(zf.namelist()):
+            try:
+                findings.extend(_scan_xlsx_member(zf, member, display_path, file_type, include_formulas))
+            except (zipfile.BadZipFile, ET.ParseError, OSError, ValueError) as exc:
+                if notices is None:
+                    raise
+                notices.append(FileScanError(file_path=f"{display_path} [{member}]", error=str(exc)))
     return findings
 
 
-def _scan_pbix_connections_json(raw_text: str, display_path: str, member: str) -> list[LinkFinding]:
+def _scan_pbix_connections_json(
+    raw_text: str, display_path: str, member: str, file_type: str = "pbix"
+) -> list[LinkFinding]:
     findings: list[LinkFinding] = []
     try:
         payload = json.loads(raw_text)
@@ -424,7 +627,7 @@ def _scan_pbix_connections_json(raw_text: str, display_path: str, member: str) -
             findings.append(
                 LinkFinding(
                     file_path=display_path,
-                    file_type="pbix",
+                    file_type=file_type,
                     part_path=member,
                     category="pbix_connection",
                     target=target,
@@ -443,7 +646,7 @@ def _scan_pbix_connections_json(raw_text: str, display_path: str, member: str) -
             findings.append(
                 LinkFinding(
                     file_path=display_path,
-                    file_type="pbix",
+                    file_type=file_type,
                     part_path=member,
                     category="pbix_connection",
                     target=conn_str,
@@ -460,7 +663,7 @@ def _scan_pbix_connections_json(raw_text: str, display_path: str, member: str) -
             findings.append(
                 LinkFinding(
                     file_path=display_path,
-                    file_type="pbix",
+                    file_type=file_type,
                     part_path=member,
                     category="pbix_connection",
                     target=f"pbi://dataset/{ds_id}",
@@ -472,12 +675,22 @@ def _scan_pbix_connections_json(raw_text: str, display_path: str, member: str) -
     return findings
 
 
-def _scan_pbix_data_model_schema(raw_text: str, display_path: str, member: str) -> list[LinkFinding]:
+def _m_expression_text(expr: object) -> str:
+    if isinstance(expr, list):
+        return "\n".join(str(line) for line in expr)
+    if isinstance(expr, str):
+        return expr
+    return ""
+
+
+def _scan_pbix_data_model_schema(
+    raw_text: str, display_path: str, member: str, file_type: str = "pbix"
+) -> list[LinkFinding]:
     findings: list[LinkFinding] = []
     try:
         payload = json.loads(raw_text)
     except json.JSONDecodeError:
-        findings.extend(_extract_pq_findings(raw_text, display_path, "pbix", member, "pbix_model_schema"))
+        findings.extend(_extract_pq_findings(raw_text, display_path, file_type, member, "pbix_model_schema"))
         return findings
 
     model = payload.get("model", {}) if isinstance(payload, dict) else {}
@@ -490,7 +703,7 @@ def _scan_pbix_data_model_schema(raw_text: str, display_path: str, member: str) 
             findings.append(
                 LinkFinding(
                     file_path=display_path,
-                    file_type="pbix",
+                    file_type=file_type,
                     part_path=member,
                     category="pbix_model_schema",
                     target=conn_str,
@@ -500,6 +713,50 @@ def _scan_pbix_data_model_schema(raw_text: str, display_path: str, member: str) 
                 )
             )
 
+    # Shared expressions hold parameters, functions and staging queries. In real models
+    # the server or folder usually lives here, not in the table partitions.
+    shared: list[tuple[str, str]] = []
+    params: dict[str, str] = {}
+    for expr in model.get("expressions", []) or []:
+        if not isinstance(expr, dict):
+            continue
+        name = str(expr.get("name") or "")
+        text = _m_expression_text(expr.get("expression"))
+        if not text:
+            continue
+        shared.append((name, text))
+        quoted_name = '#"' + name.replace('"', '""') + '"'
+        params.update(_m_shared_literals(f"shared {quoted_name} = {text};"))
+
+    for name, text in shared:
+        if name in params:
+            value = params[name]
+            if _M_PATH_LITERAL_RE.match(value):
+                findings.append(
+                    LinkFinding(
+                        file_path=display_path,
+                        file_type=file_type,
+                        part_path=f"{member}:expression[{name}]",
+                        category="pbix_model_schema",
+                        target=value,
+                        target_type=classify_target(value),
+                        detail=f"parameter={name}",
+                        fixable_in_v1=False,
+                    )
+                )
+            continue
+        findings.extend(
+            _extract_pq_findings(
+                text,
+                display_path,
+                file_type,
+                f"{member}:expression[{name}]",
+                "pbix_model_schema",
+                params,
+                include_literals=True,
+            )
+        )
+
     for table in model.get("tables", []) or []:
         if not isinstance(table, dict):
             continue
@@ -508,28 +765,39 @@ def _scan_pbix_data_model_schema(raw_text: str, display_path: str, member: str) 
             if not isinstance(part, dict):
                 continue
             src = part.get("source") or {}
-            expr = src.get("expression")
-            if isinstance(expr, list):
-                expr_text = "\n".join(str(line) for line in expr)
-            elif isinstance(expr, str):
-                expr_text = expr
-            else:
-                expr_text = ""
+            expr_text = _m_expression_text(src.get("expression"))
             if expr_text:
-                sub = _extract_pq_findings(
-                    expr_text,
-                    display_path,
-                    "pbix",
-                    f"{member}:table[{tname}]",
-                    "pbix_model_schema",
+                findings.extend(
+                    _extract_pq_findings(
+                        expr_text,
+                        display_path,
+                        file_type,
+                        f"{member}:table[{tname}]",
+                        "pbix_model_schema",
+                        params,
+                        include_literals=True,
+                    )
                 )
-                findings.extend(sub)
     return findings
 
 
-def _scan_pbix_data_mashup(raw_bytes: bytes, display_path: str, member: str) -> list[LinkFinding]:
+def _scan_pbix_data_mashup(
+    raw_bytes: bytes, display_path: str, member: str, file_type: str = "pbix"
+) -> list[LinkFinding]:
     findings: list[LinkFinding] = []
-    # MS-QDEFF embeds a standard ZIP archive starting with PK\x03\x04 containing Formulas/Section1.m
+    # Real Power BI / Excel streams: MS-QDEFF header, then the package cut out by its declared length
+    formula_text = _qdeff_formula_text(raw_bytes)
+    if formula_text:
+        return _extract_pq_findings(
+            formula_text,
+            display_path,
+            file_type,
+            f"{member}:Formulas/Section1.m",
+            "power_query_m",
+            include_literals=True,
+        )
+
+    # Header-less variants: open the first embedded ZIP archive
     pk_idx = raw_bytes.find(b"PK\x03\x04")
     if pk_idx != -1:
         try:
@@ -541,7 +809,7 @@ def _scan_pbix_data_mashup(raw_bytes: bytes, display_path: str, member: str) -> 
                             _extract_pq_findings(
                                 inner_text,
                                 display_path,
-                                "pbix",
+                                file_type,
                                 f"{member}:{inner_name}",
                                 "power_query_m",
                             )
@@ -553,25 +821,52 @@ def _scan_pbix_data_mashup(raw_bytes: bytes, display_path: str, member: str) -> 
 
     # Fallback: scan decoded text representation for Power Query calls
     decoded = _decode_pbix_text(raw_bytes)
-    findings.extend(_extract_pq_findings(decoded, display_path, "pbix", member, "power_query_m"))
+    findings.extend(_extract_pq_findings(decoded, display_path, file_type, member, "power_query_m"))
     return findings
 
 
-def _scan_pbix(path: Path, display_path: str) -> list[LinkFinding]:
-    """Strictly read-only scan of Power BI .pbix ZIP metadata parts."""
+def _scan_pbix(
+    path: Path,
+    display_path: str,
+    notices: list[FileScanError] | None = None,
+) -> list[LinkFinding]:
+    """Strictly read-only scan of Power BI .pbix / .pbit ZIP metadata parts.
+
+    A .pbix saved by current Power BI Desktop keeps its queries inside the compressed
+    DataModel part and has neither DataModelSchema nor DataMashup. That case is reported
+    through ``notices`` so an empty result is never mistaken for "no data sources".
+    """
+    file_type = path.suffix.lower().lstrip(".") or "pbix"
     findings: list[LinkFinding] = []
+    has_binary_model = False
+    has_readable_queries = False
+    seen_sources: set[tuple[str, str]] = set()
     with zipfile.ZipFile(path, "r") as zf:
         for member in sorted(zf.namelist()):
             lower = member.lower()
+            part_findings: list[LinkFinding] = []
             if lower == "connections":
                 raw_text = _decode_pbix_text(_read_member_bounded(zf, member))
-                findings.extend(_scan_pbix_connections_json(raw_text, display_path, member))
+                part_findings = _scan_pbix_connections_json(raw_text, display_path, member, file_type)
             elif lower == "datamodelschema":
+                has_readable_queries = True
                 raw_text = _decode_pbix_text(_read_member_bounded(zf, member))
-                findings.extend(_scan_pbix_data_model_schema(raw_text, display_path, member))
+                part_findings = _scan_pbix_data_model_schema(raw_text, display_path, member, file_type)
             elif lower == "datamashup":
+                has_readable_queries = True
                 raw_bytes = _read_member_bounded(zf, member)
-                findings.extend(_scan_pbix_data_mashup(raw_bytes, display_path, member))
+                part_findings = _scan_pbix_data_mashup(raw_bytes, display_path, member, file_type)
+            elif lower == "datamodel":
+                has_binary_model = True
+            for finding in part_findings:
+                # A template lists each query in both DataMashup and DataModelSchema: report it once
+                key = (finding.target, finding.detail.split(";")[0])
+                if finding.category in {"power_query_m", "pbix_model_schema"} and key in seen_sources:
+                    continue
+                seen_sources.add(key)
+                findings.append(finding)
+    if has_binary_model and not has_readable_queries and notices is not None:
+        notices.append(FileScanError(file_path=display_path, error=PBIX_MODEL_NOT_READABLE))
     return findings
 
 
@@ -633,14 +928,16 @@ def scan_path(
             result.xlsx_count += 1
         elif ext == ".xlsm":
             result.xlsm_count += 1
-        elif ext == ".pbix":
+        elif ext in {".pbix", ".pbit"}:
             result.pbix_count += 1
 
         try:
             if ext in {".xlsx", ".xlsm"}:
-                file_findings = _scan_xlsx_or_xlsm(fpath, display_path, include_formulas=include_formulas)
-            elif ext == ".pbix":
-                file_findings = _scan_pbix(fpath, display_path)
+                file_findings = _scan_xlsx_or_xlsm(
+                    fpath, display_path, include_formulas=include_formulas, notices=result.errors
+                )
+            elif ext in {".pbix", ".pbit"}:
+                file_findings = _scan_pbix(fpath, display_path, notices=result.errors)
             else:
                 file_findings = []
             result.findings.extend(_dedupe_findings(file_findings))

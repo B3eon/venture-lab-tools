@@ -1,21 +1,16 @@
-"""Safe bulk .xlsx/.xlsm repoint engine with dry-run diff, .bak backups, and round-trip checks."""
+"""Bulk .xlsx/.xlsm repoint planner (dry-run preview in MIT base; --apply via Pro add-on)."""
 
 from __future__ import annotations
 
-import hashlib
-import os
 import re
-import shutil
-import tempfile
 import zipfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 from xml.dom import minidom
 from xml.etree import ElementTree as ET
 
-from .license import LicenseError, resolve_license
 from .mapping import MappingRule, apply_rules_to_target, sort_rules
 from .scanner import (
     _EXTERNAL_LINK_REL_TYPES,
@@ -24,8 +19,12 @@ from .scanner import (
     _read_member_bounded,
 )
 
-SUPPORTED_REPOINT_EXTENSIONS = (".xlsx", ".xlsm", ".pbix")
+SUPPORTED_REPOINT_EXTENSIONS = (".xlsx", ".xlsm", ".pbix", ".pbit")
 _XML_DECL_RE = re.compile(rb"^\s*<\?xml[^?]*\?>")
+
+
+class ProPackageRequiredError(PermissionError):
+    """Raised when --apply is requested without the commercial Pro add-on installed."""
 
 
 @dataclass(frozen=True)
@@ -95,14 +94,6 @@ class RepointResult:
             "changes": [c.to_dict() for c in self.changes],
             "errors": list(self.errors),
         }
-
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def _local_name(node: Any) -> str:
@@ -378,6 +369,33 @@ def _rewrite_workbook_or_sheet_member(
     return _serialize_dom_preserving_decl(dom, xml_bytes), changes
 
 
+def _member_mentions_old_prefix(zf: zipfile.ZipFile, member: str, rules: Sequence[MappingRule]) -> bool:
+    """Streamed check: can any rule apply inside this part at all?
+
+    Large data sheets almost never carry a path in a formula. Reading the part in chunks
+    lets those sheets be skipped without loading them, instead of failing the whole
+    workbook on the per-part size limit.
+    """
+    needles: list[tuple[bytes, bool]] = []
+    for rule in rules:
+        for text in {rule.old_prefix, rule.old_prefix.replace("&", "&amp;")}:
+            needle = text if rule.case_sensitive else text.lower()
+            needles.append((needle.encode("utf-8"), rule.case_sensitive))
+    overlap = max(len(needle) for needle, _ in needles)
+    tail = b""
+    with zf.open(zf.getinfo(member), "r") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                return False
+            window = tail + chunk
+            lowered = window.lower()
+            for needle, case_sensitive in needles:
+                if needle in (window if case_sensitive else lowered):
+                    return True
+            tail = window[-overlap:]
+
+
 def _plan_workbook_rewrites(
     path: Path,
     display_path: str,
@@ -413,6 +431,8 @@ def _plan_workbook_rewrites(
                 lower == "xl/workbook.xml"
                 or (lower.startswith("xl/worksheets/") and lower.endswith(".xml"))
             ):
+                if lower != "xl/workbook.xml" and not _member_mentions_old_prefix(zf, member, rules):
+                    continue
                 raw = _read_member_bounded(zf, member)
                 new_bytes, changes = _rewrite_workbook_or_sheet_member(
                     raw, member, display_path, file_type, rules
@@ -425,64 +445,18 @@ def _plan_workbook_rewrites(
     return updated_members, all_changes
 
 
-def _create_verified_backup(
-    source_path: Path,
-    display_path: str,
-    backup_dir: Path | None,
-    stamp: str,
-) -> Path:
-    if backup_dir is not None:
-        dest_base = backup_dir / f"{display_path}.{stamp}.bak"
-    else:
-        dest_base = source_path.with_name(f"{source_path.name}.{stamp}.bak")
-
-    dest = dest_base
-    counter = 1
-    while dest.exists():
-        dest = dest_base.with_name(f"{dest_base.stem}.{counter}.bak")
-        counter += 1
-
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    orig_hash = _sha256_file(source_path)
-    shutil.copy2(source_path, dest)
-    if _sha256_file(dest) != orig_hash:
-        raise OSError(f"Backup verification failed for {source_path} -> {dest}")
-    return dest
-
-
-def _apply_workbook_rewrites_atomic(
-    source_path: Path,
-    updated_members: dict[str, bytes],
-    backup_path: Path,
-) -> None:
-    if not backup_path.is_file():
-        raise OSError(f"Refusing to modify {source_path}: missing verified backup {backup_path}")
-
-    fd, tmp_name = tempfile.mkstemp(dir=source_path.parent, prefix=".elm_tmp_", suffix=source_path.suffix)
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-
+def _load_pro_apply() -> Callable[[Path, str, dict[str, bytes], Path | None, str], Path]:
+    """Load the commercial Pro apply hook if excel-link-migrator-pro is installed."""
     try:
-        with zipfile.ZipFile(source_path, "r") as zin, zipfile.ZipFile(tmp_path, "w") as zout:
-            for info in zin.infolist():
-                data = updated_members.get(info.filename)
-                if data is None:
-                    data = zin.read(info.filename)
-                new_info = zipfile.ZipInfo(filename=info.filename, date_time=info.date_time)
-                new_info.compress_type = info.compress_type
-                new_info.external_attr = info.external_attr
-                zout.writestr(new_info, data)
-
-        with zipfile.ZipFile(tmp_path, "r") as zverify:
-            corrupt_member = zverify.testzip()
-            if corrupt_member is not None:
-                raise zipfile.BadZipFile(f"Post-write ZIP CRC check failed on member '{corrupt_member}'")
-
-        os.replace(tmp_path, source_path)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
+        from excel_link_migrator_pro import apply_planned_repoint
+    except ImportError as exc:
+        raise ProPackageRequiredError(
+            "Applying workbook changes (--apply) requires the Excel Link Migrator Pro package "
+            "($79 one-time at https://buy.stripe.com/dRm8wP8Py5aS3MRa9X7kc00). "
+            "Install the emailed Pro archive with `pip install excel-link-migrator-pro-0.3.0.zip` "
+            "to unlock --apply; the public MIT package provides free read-only scan and dry-run previews."
+        ) from exc
+    return apply_planned_repoint
 
 
 def repoint_path(
@@ -492,21 +466,16 @@ def repoint_path(
     dry_run: bool = True,
     include_formulas: bool = True,
     backup_dir: Path | str | None = None,
-    license_key: str | None = None,
-    license_config_path: Path | None = None,
 ) -> RepointResult:
-    """Preview (dry-run) or safely apply bulk .xlsx/.xlsm target repointing.
+    """Preview (dry-run) or apply bulk .xlsx/.xlsm target repointing.
 
-    Strictly skips .pbix writes in v1. Requires a valid Pro license when dry_run=False.
+    Strictly skips .pbix/.pbit writes in v1. Requires the Pro add-on package when dry_run=False.
     """
     if not rules:
         raise ValueError("At least one MappingRule is required")
 
     ordered_rules = sort_rules(rules)
-    if not dry_run:
-        status = resolve_license(explicit_key=license_key, config_path=license_config_path)
-        if not status.valid:
-            raise LicenseError(status.reason)
+    pro_apply = None if dry_run else _load_pro_apply()
 
     root_path = Path(root).resolve()
     if not root_path.exists():
@@ -526,12 +495,12 @@ def repoint_path(
         file_type = ext.lstrip(".")
         result.files_inspected += 1
 
-        if ext == ".pbix":
+        if ext in {".pbix", ".pbit"}:
             result.pbix_skipped_count += 1
             result.file_summaries.append(
                 FileRepointSummary(
                     file_path=display_path,
-                    file_type="pbix",
+                    file_type=file_type,
                     status="skipped_pbix",
                     changes_count=0,
                 )
@@ -556,7 +525,7 @@ def repoint_path(
                 )
                 continue
 
-            if dry_run:
+            if dry_run or pro_apply is None:
                 result.changes.extend(file_changes)
                 result.file_summaries.append(
                     FileRepointSummary(
@@ -568,8 +537,7 @@ def repoint_path(
                 )
                 continue
 
-            bak_path = _create_verified_backup(fpath, display_path, resolved_backup_dir, stamp)
-            _apply_workbook_rewrites_atomic(fpath, updated_members, bak_path)
+            bak_path = pro_apply(fpath, display_path, updated_members, resolved_backup_dir, stamp)
             result.files_modified += 1
             result.changes.extend(file_changes)
             result.file_summaries.append(
