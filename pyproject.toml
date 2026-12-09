@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "excel-link-migrator"
+version = "0.2.0"
+description = "Inventory scanner and safe bulk .xlsx/.xlsm repoint utility for Excel external links and Power BI (.pbix) data sources."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+excel-link-migrator = "excel_link_migrator.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["excel_link_migrator*"]

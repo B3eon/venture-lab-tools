@@ -1,0 +1,485 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Excel Link Migrator — Inventory &amp; Bulk .xlsx/.xlsm Repoint Utility</title>
+  <meta name="description" content="Zero-dependency local Python CLI to inventory Excel (.xlsx/.xlsm) external links, formulas, and Power BI (.pbix) data sources before file-server or SharePoint migrations, plus bulk .xlsx/.xlsm repointing with .bak backups.">
+  <style>
+    :root {
+      --bg: #f6f8fa;
+      --surface: #ffffff;
+      --surface-alt: #f0f4f8;
+      --ink: #0f172a;
+      --muted: #475569;
+      --border: #d0d7de;
+      --accent: #0f52ba;
+      --accent-hover: #0b3d8c;
+      --accent-soft: #e8f0fe;
+      --ok: #137333;
+      --ok-soft: #e6f4ea;
+      --warn: #8a5300;
+      --warn-soft: #fef7e0;
+      --code-bg: #0f172a;
+      --code-fg: #e2e8f0;
+      --radius: 10px;
+      --max-w: 980px;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      color: var(--ink);
+      background: var(--bg);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+
+    a:hover {
+      text-decoration: underline;
+    }
+
+    .wrap {
+      max-width: var(--max-w);
+      margin: 0 auto;
+      padding: 0 20px;
+    }
+
+    header {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 14px 0;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      font-weight: 700;
+      font-size: 1.05rem;
+      color: var(--ink);
+      letter-spacing: -0.01em;
+    }
+
+    .brand span {
+      color: var(--accent);
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+      flex-wrap: wrap;
+      font-size: 0.94rem;
+    }
+
+    .hero {
+      padding: 52px 0 40px;
+      background: linear-gradient(180deg, #ffffff 0%, var(--bg) 100%);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .eyebrow {
+      display: inline-block;
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--accent);
+      background: var(--accent-soft);
+      padding: 4px 10px;
+      border-radius: 999px;
+      margin-bottom: 14px;
+    }
+
+    h1 {
+      margin: 0 0 14px;
+      font-size: clamp(1.75rem, 3.4vw, 2.55rem);
+      line-height: 1.18;
+      letter-spacing: -0.02em;
+      max-width: 780px;
+    }
+
+    .lead {
+      font-size: 1.08rem;
+      color: var(--muted);
+      max-width: 720px;
+      margin: 0 0 24px;
+    }
+
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+      margin-bottom: 18px;
+    }
+
+    .btn {
+      display: inline-block;
+      padding: 12px 20px;
+      border-radius: 8px;
+      font-weight: 600;
+      font-size: 0.96rem;
+      border: 1px solid transparent;
+      cursor: pointer;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      color: #ffffff;
+    }
+
+    .btn-primary:hover {
+      background: var(--accent-hover);
+      text-decoration: none;
+    }
+
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--ink);
+      border-color: var(--border);
+    }
+
+    .btn-secondary:hover {
+      background: var(--surface-alt);
+      text-decoration: none;
+    }
+
+    .trust-note {
+      font-size: 0.88rem;
+      color: var(--muted);
+      margin: 0;
+    }
+
+    section {
+      padding: 36px 0;
+    }
+
+    h2 {
+      margin: 0 0 14px;
+      font-size: 1.45rem;
+      letter-spacing: -0.015em;
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      gap: 18px;
+    }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 16px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px;
+    }
+
+    .card h3 {
+      margin: 0 0 8px;
+      font-size: 1.08rem;
+    }
+
+    .card p, .card li {
+      color: var(--muted);
+      font-size: 0.95rem;
+    }
+
+    .card ul {
+      margin: 10px 0 0;
+      padding-left: 18px;
+    }
+
+    .card li + li {
+      margin-top: 6px;
+    }
+
+    .badge {
+      display: inline-block;
+      font-size: 0.78rem;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      margin-bottom: 8px;
+    }
+
+    .badge-ok {
+      background: var(--ok-soft);
+      color: var(--ok);
+    }
+
+    .badge-warn {
+      background: var(--warn-soft);
+      color: var(--warn);
+    }
+
+    pre {
+      background: var(--code-bg);
+      color: var(--code-fg);
+      padding: 16px;
+      border-radius: 8px;
+      overflow-x: auto;
+      font-size: 0.87rem;
+      line-height: 1.5;
+      margin: 12px 0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.9em;
+    }
+
+    .notice {
+      background: var(--warn-soft);
+      border: 1px solid #f2d08a;
+      border-radius: var(--radius);
+      padding: 16px 18px;
+      color: #4a2e00;
+      font-size: 0.94rem;
+    }
+
+    .notice strong {
+      color: #362100;
+    }
+
+    .pricing-card {
+      border: 2px solid var(--accent);
+      position: relative;
+    }
+
+    .price {
+      font-size: 2rem;
+      font-weight: 800;
+      margin: 4px 0 10px;
+      color: var(--ink);
+    }
+
+    .price small {
+      font-size: 0.9rem;
+      font-weight: 500;
+      color: var(--muted);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+      font-size: 0.93rem;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    th {
+      background: var(--surface-alt);
+      font-weight: 600;
+    }
+
+    tr:last-child td {
+      border-bottom: none;
+    }
+
+    footer {
+      border-top: 1px solid var(--border);
+      background: var(--surface);
+      padding: 26px 0;
+      margin-top: 24px;
+      font-size: 0.88rem;
+      color: var(--muted);
+    }
+
+    .footer-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap nav">
+      <div class="brand">Excel<span>LinkMigrator</span></div>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#how-it-works">How it works</a>
+        <a href="#scope">Scope &amp; .pbix boundary</a>
+        <a href="#pricing">Pricing</a>
+        <a href="https://github.com/B3eon/venture-lab-tools" target="_blank" rel="noopener">GitHub Repo</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="wrap">
+        <span class="eyebrow">100% Local Python CLI &bull; Zero Dependencies &bull; Runs Offline</span>
+        <h1>Audit every broken Excel &amp; Power BI data link before cutover—and bulk-repoint <code>.xlsx</code> / <code>.xlsm</code> paths safely.</h1>
+        <p class="lead">
+          Moving a Windows file share, UNC server, or SharePoint library? Scan folders of workbooks and reports locally to list every external link, query table, formula reference, and Power Query source, then bulk-repoint <code>.xlsx</code> and <code>.xlsm</code> paths with dry-run diffs and verified <code>.bak</code> backups.
+        </p>
+        <div class="cta-row">
+          <a class="btn btn-primary" href="https://github.com/B3eon/venture-lab-tools" target="_blank" rel="noopener">Run Free Read-Only Scanner (GitHub)</a>
+          <a class="btn btn-secondary" href="https://buy.stripe.com/dRm8wP8Py5aS3MRa9X7kc00" target="_blank" rel="noopener">Buy Pro Repoint License — $79 One-Time</a>
+        </div>
+        <p class="trust-note">
+          No cloud uploads, no Excel COM automation required, Python &ge; 3.10 standard library only.
+        </p>
+      </div>
+    </section>
+
+    <section id="how-it-works">
+      <div class="wrap">
+        <h2>Three-step migration workflow</h2>
+        <div class="grid-3">
+          <div class="card">
+            <span class="badge badge-ok">Free &amp; Read-Only</span>
+            <h3>1. Inventory everything</h3>
+            <p>Scan a directory tree to generate Console, JSON, CSV, or single-file HTML audit reports showing top legacy server roots and exact fixable link counts.</p>
+          </div>
+          <div class="card">
+            <span class="badge badge-ok">Free Preview</span>
+            <h3>2. Preview exact diffs</h3>
+            <p>Pass a CSV/JSON prefix mapping table or <code>--old</code> / <code>--new</code> pair to <code>repoint</code> in default dry-run mode to inspect every planned target change.</p>
+          </div>
+          <div class="card">
+            <span class="badge badge-ok">Pro ($79 One-Time)</span>
+            <h3>3. Apply with .bak backups</h3>
+            <p>Run <code>repoint --apply</code> to create SHA-256 verified <code>.bak</code> backups first, rewrite XML parts atomically, and verify ZIP CRC integrity via <code>testzip()</code>.</p>
+          </div>
+        </div>
+
+        <pre><code># 1. Free read-only scan across .xlsx, .xlsm, and .pbix files
+python -m excel_link_migrator scan C:\Shared\Finance --format all --out .\audit_report
+
+# 2. Free dry-run diff preview using a CSV mapping table (old_prefix,new_prefix)
+python -m excel_link_migrator repoint C:\Shared\Finance --map-file .\mappings.csv
+
+# 3. Activate Pro license once and apply .xlsx/.xlsm rewrites with .bak backups
+python -m excel_link_migrator activate --key ELM1-YOURTAG-0001-XXXXXXXXXXXX
+python -m excel_link_migrator repoint C:\Shared\Finance --map-file .\mappings.csv --apply</code></pre>
+      </div>
+    </section>
+
+    <section id="scope">
+      <div class="wrap">
+        <h2>What gets inspected &amp; what gets modified</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>File / Target Type</th>
+              <th><code>scan</code> (Free)</th>
+              <th><code>repoint --apply</code> (Pro)</th>
+              <th>Notes</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>.xlsx</code> / <code>.xlsm</code> external links &amp; hyperlinks</td>
+              <td>Inspected</td>
+              <td>Rewritten</td>
+              <td>Updates <code>externalLink</code> &amp; hyperlink relationship XML targets; preserves <code>file:///</code> scheme when present.</td>
+            </tr>
+            <tr>
+              <td><code>.xlsx</code> / <code>.xlsm</code> connections, query tables &amp; formulas</td>
+              <td>Inspected</td>
+              <td>Rewritten</td>
+              <td>Updates connection strings, query locations, worksheet formulas, and <code>definedNames</code> (unless <code>--no-formulas</code>).</td>
+            </tr>
+            <tr>
+              <td>Power BI <code>.pbix</code> (<code>Connections</code>, <code>DataModelSchema</code>, <code>DataMashup</code>)</td>
+              <td>Inspected (Read-Only)</td>
+              <td><strong>Skipped in v1</strong></td>
+              <td>Reported in inventory so you know which <code>.pbix</code> files need Power BI Desktop updates.</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <div class="notice" style="margin-top: 18px;">
+          <strong>Important v1 Safety Boundary:</strong> Version 1 performs <strong>read-only inventory</strong> on Power BI <code>.pbix</code> files and never writes to <code>.pbix</code> binaries. Before modifying any <code>.xlsx</code> or <code>.xlsm</code> workbook, <code>repoint --apply</code> copies the original to a SHA-256 verified <code>.bak</code> file, writes changes to a temporary archive, verifies every ZIP member CRC, and only then replaces the workbook. Always test on a copy of your migration folder first.
+        </div>
+      </div>
+    </section>
+
+    <section id="pricing">
+      <div class="wrap">
+        <h2>Simple, expense-friendly pricing</h2>
+        <div class="grid-2">
+          <div class="card">
+            <h3>Free Inventory &amp; Dry-Run</h3>
+            <div class="price">$0 <small>MIT / Open CLI</small></div>
+            <p>Everything needed to scope your migration and verify counts before cutover.</p>
+            <ul>
+              <li>Full read-only <code>scan</code> for <code>.xlsx</code>, <code>.xlsm</code>, and <code>.pbix</code></li>
+              <li>Text, JSON, CSV, and self-contained HTML audit reports</li>
+              <li><code>repoint</code> dry-run diff preview with CSV/JSON prefix maps</li>
+              <li>Longest-prefix-wins &amp; path-boundary matching guards</li>
+            </ul>
+            <p style="margin-top: 16px;">
+              <a class="btn btn-secondary" href="https://github.com/B3eon/venture-lab-tools" target="_blank" rel="noopener">Get Free Scanner on GitHub</a>
+            </p>
+          </div>
+
+          <div class="card pricing-card">
+            <h3>Pro Bulk Repoint License</h3>
+            <div class="price">$79 <small>USD one-time &bull; no subscription</small></div>
+            <p>For BI analysts and IT teams who need to bulk-update <code>.xlsx</code> and <code>.xlsm</code> paths on cutover day.</p>
+            <ul>
+              <li>Unlocks <code>repoint --apply</code> across entire directory trees</li>
+              <li>SHA-256 verified <code>.bak</code> backups (adjacent or <code>--backup-dir</code>)</li>
+              <li>Atomic temp-file ZIP rewrite with post-write CRC verification</li>
+              <li>Offline <code>ELM1-...</code> key activation—works in air-gapped environments</li>
+            </ul>
+            <p style="margin-top: 16px;">
+              <a class="btn btn-primary" href="https://buy.stripe.com/dRm8wP8Py5aS3MRa9X7kc00" target="_blank" rel="noopener">Buy Pro License ($79) via Stripe</a>
+            </p>
+            <p class="trust-note">
+              Checkout operated by Venture Lab Tools via Stripe. Your offline <code>ELM1-...</code> activation key is sent to your checkout email—no account or external license server required.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap footer-row">
+      <div>
+        <strong>Venture Lab Tools</strong> &bull; Excel Link Migrator v0.2.0
+      </div>
+      <div>
+        <a href="https://github.com/B3eon/venture-lab-tools" target="_blank" rel="noopener">Source on GitHub</a>
+        &middot;
+        <a href="https://b3eon.github.io/venture-lab-tools/" target="_blank" rel="noopener">Project Page</a>
+        &middot;
+        <a href="https://buy.stripe.com/dRm8wP8Py5aS3MRa9X7kc00" target="_blank" rel="noopener">Stripe Checkout ($79)</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>
